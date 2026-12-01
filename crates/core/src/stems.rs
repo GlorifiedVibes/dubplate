@@ -63,19 +63,27 @@ impl TrackStems {
 }
 
 // ── Stem cache ────────────────────────────────────────────────────────────────
-// Binary format: magic(4) + version(4) + sample_rate(4) + n_frames(8) + [4 stems × raw f32 LE]
+// Two layouts, told apart by the magic; both are magic(4) + version(4) + sample_rate(4) + n_frames(8), then:
+//   "FSTM"  4 stems × raw f32 LE (the old layout, still read)
+//   "FS16"  4 × scale (f32 LE), then 4 stems × i16 LE; a sample is i16 × its stem's scale
 // n_frames = number of stereo frames = stem Vec length / 2.
 //
-// Version history — bump it whenever the separation maths changes, so stale stems are recomputed:
+// 16 bits are plenty for a stem: each stem's scale is its own peak / 32767, so nothing clips (a stem may go past
+// 1.0) and the rounding error is ~98 dB under that stem's peak. Played, the four sum to a noise floor about 90 dB
+// under the music, below what a 16-bit MP3 or CD already has. Half the size of f32.
+//
+// Version history (the same in both layouts) — bump it whenever the separation maths changes, so stale stems are
+// recomputed:
 //   1  per-segment RMS scaling, DC offset left in (loud tracks lost vocals and misplaced bass)
 //   2  demucs-style whole-track mean/std normalisation, DC removed (see stem_pipeline)
 
-const STEMS_MAGIC: &[u8; 4] = b"FSTM";
+const STEMS_MAGIC_F32: &[u8; 4] = b"FSTM";
+const STEMS_MAGIC_I16: &[u8; 4] = b"FS16";
 const STEMS_VERSION: u32 = 2;
 
-/// `<cache dir>/<sha256>.stems` (`~/.cache/dubplate` on Linux)
+/// `<stems dir>/<sha256>.stems`: the cache folder (`~/.cache/dubplate` on Linux) unless `storage.toml` names another.
 pub fn stems_cache_path(audio_path: &Path) -> Option<PathBuf> {
-    let dir = crate::paths::cache_dir();
+    let dir = crate::storage::stems_dir();
     let hash = crate::cache::path_hash_hex(audio_path);
     Some(dir.join(format!("{hash}.stems")))
 }
@@ -90,27 +98,96 @@ pub fn save_stems_cache(audio_path: &Path, stems: &TrackStems) {
         return;
     }
     let Some(path) = stems_cache_path(audio_path) else { return };
-    let n_frames = (stems.drums.len() / 2) as u64;
-    let write = || -> std::io::Result<()> {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
+    match write_stems_file(&path, stems) {
+        Ok(()) => {
+            log::info!("stems cached → {}", path.display());
+            crate::storage::enforce_stems_limit(Some(&path));
         }
-        let mut w = BufWriter::new(std::fs::File::create(&path)?);
-        w.write_all(STEMS_MAGIC)?;
-        w.write_all(&STEMS_VERSION.to_le_bytes())?;
-        w.write_all(&stems.sample_rate.to_le_bytes())?;
-        w.write_all(&n_frames.to_le_bytes())?;
-        for stem in [&stems.drums, &stems.bass, &stems.other, &stems.vocals] {
-            for &v in stem {
-                w.write_all(&v.to_le_bytes())?;
-            }
-        }
-        Ok(())
-    };
-    match write() {
-        Ok(()) => log::info!("stems cached → {}", path.display()),
         Err(e) => log::warn!("stems cache write failed: {e}"),
     }
+}
+
+/// The scale that maps a stem's peak to the largest i16.
+fn i16_scale(stem: &[f32]) -> f32 {
+    let peak = stem.iter().fold(0.0f32, |m, v| if v.is_finite() { m.max(v.abs()) } else { m });
+    if peak > 0.0 {
+        peak / i16::MAX as f32
+    } else {
+        1.0
+    }
+}
+
+/// Writes `stems` in the 16-bit layout, through a `.part` file so a write cut short is never read as whole.
+pub fn write_stems_file(path: &Path, stems: &TrackStems) -> std::io::Result<()> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let part = path.with_extension("stems.part");
+    let all = [&stems.drums, &stems.bass, &stems.other, &stems.vocals];
+    let scales = all.map(|s| i16_scale(s));
+    {
+        let mut w = BufWriter::new(std::fs::File::create(&part)?);
+        w.write_all(STEMS_MAGIC_I16)?;
+        w.write_all(&STEMS_VERSION.to_le_bytes())?;
+        w.write_all(&stems.sample_rate.to_le_bytes())?;
+        w.write_all(&((stems.drums.len() / 2) as u64).to_le_bytes())?;
+        for s in scales {
+            w.write_all(&s.to_le_bytes())?;
+        }
+        for (stem, scale) in all.iter().zip(scales) {
+            let inv = 1.0 / scale;
+            for &v in stem.iter() {
+                let q = if v.is_finite() { (v * inv).round().clamp(-32767.0, 32767.0) as i16 } else { 0 };
+                w.write_all(&q.to_le_bytes())?;
+            }
+        }
+        w.flush()?;
+    }
+    std::fs::rename(&part, path)
+}
+
+/// What a stems file holds: the stems, and whether it is in the old f32 layout.
+pub fn read_stems_file(path: &Path) -> Option<(TrackStems, bool)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 20 {
+        return None;
+    }
+    let old = match &bytes[0..4] {
+        m if m == STEMS_MAGIC_F32 => true,
+        m if m == STEMS_MAGIC_I16 => false,
+        _ => return None,
+    };
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != STEMS_VERSION {
+        return None;
+    }
+    let sample_rate = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let n_frames = u64::from_le_bytes(bytes[12..20].try_into().ok()?) as usize;
+    let len = n_frames.checked_mul(2)?;
+    let mut stems: [Vec<f32>; 4] = Default::default();
+    if old {
+        if bytes.len() < 20 + 4 * len * 4 {
+            return None;
+        }
+        for (i, s) in stems.iter_mut().enumerate() {
+            let at = 20 + i * len * 4;
+            *s = bytes[at..at + len * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        }
+    } else {
+        if bytes.len() < 36 + 4 * len * 2 {
+            return None;
+        }
+        for (i, s) in stems.iter_mut().enumerate() {
+            let scale = f32::from_le_bytes(bytes[20 + i * 4..24 + i * 4].try_into().ok()?);
+            let at = 36 + i * len * 2;
+            *s = bytes[at..at + len * 2]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes(c.try_into().unwrap()) as f32 * scale)
+                .collect();
+        }
+    }
+    let [drums, bass, other, vocals] = stems;
+    Some((TrackStems { drums, bass, other, vocals, sample_rate }, old))
 }
 
 pub fn load_stems_cache(audio_path: &Path) -> Option<Arc<TrackStems>> {
@@ -123,43 +200,18 @@ pub fn load_stems_cache(audio_path: &Path) -> Option<Arc<TrackStems>> {
     if cache_mtime < audio_mtime {
         return None;
     }
-
-    let bytes = std::fs::read(&path).ok()?;
-    if bytes.len() < 24 {
-        return None;
+    let (stems, old) = read_stems_file(&path)?;
+    if old {
+        // Saved again in the 16-bit layout: half the room from now on.
+        match write_stems_file(&path, &stems) {
+            Ok(()) => log::info!("stems cache made 16-bit: {}", path.display()),
+            Err(e) => log::warn!("stems cache {}: {e}", path.display()),
+        }
+    } else {
+        crate::storage::touch(&path);
     }
-    if &bytes[0..4] != STEMS_MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    if version != STEMS_VERSION {
-        return None;
-    }
-    let sample_rate = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let n_frames = u64::from_le_bytes(bytes[12..20].try_into().ok()?) as usize;
-
-    let expected = 20 + 4 * n_frames * 2 * 4; // 4 stems × 2ch × n_frames × f32
-    if bytes.len() < expected {
-        return None;
-    }
-
-    let mut offset = 20usize;
-    let mut read_stem = || -> Vec<f32> {
-        let len = n_frames * 2;
-        let v: Vec<f32> = bytes[offset..offset + len * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        offset += len * 4;
-        v
-    };
-    let drums = read_stem();
-    let bass = read_stem();
-    let other = read_stem();
-    let vocals = read_stem();
-
     log::info!("stems cache hit: {}", audio_path.display());
-    Some(Arc::new(TrackStems { drums, bass, other, vocals, sample_rate }))
+    Some(Arc::new(stems))
 }
 
 fn file_mtime_secs(path: &Path) -> Option<u64> {
@@ -493,5 +545,37 @@ mod wave_tests {
         assert!(peak(1) > 0.6, "bass {}", peak(1));
         assert!((0.05..0.15).contains(&peak(3)), "vocals {}", peak(3));
         assert!(w.0.iter().all(|s| s.total_frames == n as u64));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_bit_stems_come_back_within_half_a_step_of_their_own_peak_and_loud_ones_do_not_clip() {
+        let n = 4000;
+        let wave = |amp: f32, f: f32| -> Vec<f32> { (0..n * 2).map(|i| amp * (i as f32 * f).sin()).collect() };
+        let stems = TrackStems {
+            drums: wave(1.7, 0.01), // louder than full scale, as a separated stem can be
+            bass: wave(0.3, 0.003),
+            other: vec![0.0; n * 2],
+            vocals: wave(0.001, 0.05),
+            sample_rate: 44100,
+        };
+        let path = std::env::temp_dir().join(format!("dubplate-stems-{}.stems", std::process::id()));
+        write_stems_file(&path, &stems).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let (back, old) = read_stems_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!old);
+        assert_eq!(size as usize, 36 + 4 * n * 2 * 2, "two bytes a sample");
+        assert_eq!(back.sample_rate, 44100);
+        for (a, b) in [(&stems.drums, &back.drums), (&stems.bass, &back.bass), (&stems.vocals, &back.vocals)] {
+            let peak = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let worst = a.iter().zip(b.iter()).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+            assert!(worst <= peak / 32767.0 * 0.51, "error {worst} for peak {peak}");
+        }
+        assert!(back.other.iter().all(|v| *v == 0.0), "silence stays silent");
     }
 }

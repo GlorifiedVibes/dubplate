@@ -170,8 +170,14 @@ impl DeckView {
                 let observed = deck.shared.position_frames.load(Ordering::Relaxed) as f64;
                 let rate = t.sample_rate as f64 * deck.shared.tempo_ratio() as f64;
                 let playing = deck.shared.is_playing.load(Ordering::Relaxed);
-                (self.playhead.update(observed, rate, playing, std::time::Instant::now(), 0.06 * t.sample_rate as f64)
-                    / dur)
+                (self.playhead.update_heard(
+                    observed,
+                    rate,
+                    playing,
+                    std::time::Instant::now(),
+                    0.06 * t.sample_rate as f64,
+                    dubplate_engine::output::heard_delay_secs(dubplate_engine::output::ROUTE_MAIN),
+                ) / dur)
                     .clamp(0.0, 1.0)
             }
             None => deck.shared.progress(),

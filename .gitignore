@@ -57,3 +57,6 @@ cargo.out
 # Python bytecode (holds the absolute path of its source)
 __pycache__/
 *.pyc
+
+# The analysis/stems cache, when storage.toml puts it here: rebuilt from the music, never committed
+/cache/

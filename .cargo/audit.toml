@@ -7,6 +7,9 @@ ignore = [
     # tch -> torch-sys pulls zip 0.6 (and zstd-safe 5) to unpack libtorch at build time. Not in default builds.
     "RUSTSEC-2026-0367", "RUSTSEC-2026-0368", "RUSTSEC-2026-0369", "RUSTSEC-2026-0429",
     "RUSTSEC-2026-0403",
+    # zip 0.6 again (AES authentication not checked on short entries; stream reader trusting local-header names):
+    # torch-sys only unzips the libtorch archive it downloads itself, at build time, with the opt-in feature.
+    "RUSTSEC-2026-0545", "RUSTSEC-2026-0548",
     # --- egui / eframe 0.29 (Linux accessibility bridge: accesskit_unix -> zbus_xml -> quick-xml) -------------------
     # Quadratic parse time and unbounded allocation on hostile XML. It parses D-Bus introspection XML from the
     # desktop's own session bus, not files. Fix: upgrade egui/eframe past 0.29.

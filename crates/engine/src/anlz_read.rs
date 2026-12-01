@@ -1,6 +1,7 @@
 //! Reads the beat grid (and the audio path) from a rekordbox analysis file, `ANLZ0000.DAT`: on a USB stick under
 //! `PIONEER/USBANLZ/`, in rekordbox's own data folder (`share/PIONEER/USBANLZ`). Format notes:
-//! <https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html>. Only what a grid import needs.
+//! <https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/anlz.html>. Only what a grid import needs, plus
+//! the phrases (`PSSI`, in `ANLZ0000.EXT`) for comparing sections.
 
 use crate::deck::BeatGrid;
 
@@ -82,6 +83,76 @@ pub fn read_dat(bytes: &[u8]) -> Option<RekordboxGrid> {
     }
     let beats = beats.filter(|b| b.len() >= 2)?;
     Some(RekordboxGrid { path, beats })
+}
+
+/// One of rekordbox's phrases (its "song structure"): where it starts and what rekordbox called it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RbPhrase {
+    /// Beat number it starts on, counting the grid's beats from 1.
+    pub beat: u16,
+    /// rekordbox's phrase kind; what it means depends on [`RbPhrases::mood`] (high: 1 intro, 2 up, 3 down, 5 chorus,
+    /// 6 outro; mid and low have their own lists).
+    pub kind: u16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RbPhrases {
+    /// 1 high, 2 mid, 3 low: which set of phrase names rekordbox used.
+    pub mood: u16,
+    /// The beat the last phrase ends on.
+    pub end_beat: u16,
+    pub phrases: Vec<RbPhrase>,
+}
+
+/// rekordbox 6 and later scramble the `PSSI` tag in exported files: every byte after the entry count is XORed with
+/// this, each byte plus the entry count.
+const PSSI_MASK: [u8; 19] =
+    [0xCB, 0xE1, 0xEE, 0xFA, 0xE5, 0xEE, 0xAD, 0xEE, 0xE9, 0xD2, 0xE9, 0xEB, 0xE1, 0xE9, 0xF3, 0xE8, 0xE9, 0xF4, 0xE1];
+
+/// Parses the phrases from an `ANLZ0000.EXT`. `None` if there are none or they do not make sense (phrases that are
+/// not in order, an unknown mood).
+pub fn read_phrases(bytes: &[u8]) -> Option<RbPhrases> {
+    if bytes.get(..4)? != b"PMAI" {
+        return None;
+    }
+    let mut pos = be32(bytes, 4)? as usize;
+    while pos + 12 <= bytes.len() {
+        let len = be32(bytes, pos + 8)? as usize;
+        if len < 12 || pos + len > bytes.len() {
+            return None;
+        }
+        if &bytes[pos..pos + 4] == b"PSSI" {
+            return phrases(&bytes[pos..pos + len]);
+        }
+        pos += len;
+    }
+    None
+}
+
+fn phrases(tag: &[u8]) -> Option<RbPhrases> {
+    let n = be16(tag, 16)? as usize;
+    let entry = be32(tag, 12)? as usize;
+    if entry < 6 || tag.len() < 32 + n * entry {
+        return None;
+    }
+    let mut b = tag.to_vec();
+    // the mood is 1..=3 in the clear: anything else means the tag is scrambled
+    if !(1..=3).contains(&be16(&b, 18)?) {
+        for (i, x) in b.iter_mut().enumerate().skip(18) {
+            *x ^= PSSI_MASK[(i - 18) % PSSI_MASK.len()].wrapping_add(n as u8);
+        }
+    }
+    let mood = be16(&b, 18)?;
+    if !(1..=3).contains(&mood) {
+        return None;
+    }
+    let phrases: Vec<RbPhrase> = (0..n)
+        .map(|i| Some(RbPhrase { beat: be16(&b, 32 + i * entry + 2)?, kind: be16(&b, 32 + i * entry + 4)? }))
+        .collect::<Option<_>>()?;
+    if phrases.windows(2).any(|w| w[1].beat <= w[0].beat) {
+        return None;
+    }
+    Some(RbPhrases { mood, end_beat: be16(&b, 26)?, phrases })
 }
 
 impl RekordboxGrid {
@@ -214,5 +285,58 @@ mod tests {
         assert!((a.offset * 256.0 / 44100.0 - 1.0).abs() < 0.001);
         let b = g.to_grid(-0.051, 44100).unwrap();
         assert!((b.offset * 256.0 / 44100.0 - 0.949).abs() < 0.001);
+    }
+
+    /// A PSSI tag as rekordbox exports it: phrases at these beats, scrambled when `masked`.
+    fn ext(starts: &[(u16, u16)], mood: u16, masked: bool) -> Vec<u8> {
+        let n = starts.len();
+        let mut tag = Vec::new();
+        tag.extend(b"PSSI");
+        tag.extend(32u32.to_be_bytes());
+        tag.extend(((32 + 24 * n) as u32).to_be_bytes());
+        tag.extend(24u32.to_be_bytes());
+        tag.extend((n as u16).to_be_bytes());
+        tag.extend(mood.to_be_bytes());
+        tag.extend([0u8; 6]);
+        tag.extend(999u16.to_be_bytes());
+        tag.extend([0u8; 4]);
+        for (i, &(beat, kind)) in starts.iter().enumerate() {
+            tag.extend((i as u16 + 1).to_be_bytes());
+            tag.extend(beat.to_be_bytes());
+            tag.extend(kind.to_be_bytes());
+            tag.extend([0u8; 18]);
+        }
+        if masked {
+            for i in 18..tag.len() {
+                tag[i] ^= PSSI_MASK[(i - 18) % 19].wrapping_add(n as u8);
+            }
+        }
+        let mut f = b"PMAI".to_vec();
+        f.extend(28u32.to_be_bytes());
+        f.extend(((28 + tag.len()) as u32).to_be_bytes());
+        f.extend([0u8; 16]);
+        f.extend(tag);
+        f
+    }
+
+    #[test]
+    fn phrases_read_the_same_scrambled_or_not() {
+        let starts = [(1, 1), (33, 2), (97, 5), (161, 6)];
+        for masked in [false, true] {
+            let p = read_phrases(&ext(&starts, 1, masked)).unwrap();
+            assert_eq!(p.mood, 1);
+            assert_eq!(p.end_beat, 999);
+            assert_eq!(p.phrases.iter().map(|p| (p.beat, p.kind)).collect::<Vec<_>>(), starts);
+        }
+    }
+
+    #[test]
+    fn phrases_out_of_order_or_rubbish_are_refused() {
+        assert!(read_phrases(&ext(&[(1, 1), (33, 2), (17, 5)], 2, true)).is_none());
+        assert!(read_phrases(&ext(&[(1, 1)], 7, false)).is_none());
+        assert!(read_phrases(b"PMAI").is_none());
+        let mut cut = ext(&[(1, 1), (33, 2)], 1, true);
+        cut.truncate(60);
+        assert!(read_phrases(&cut).is_none());
     }
 }

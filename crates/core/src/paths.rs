@@ -97,8 +97,9 @@ pub fn config_dir() -> PathBuf {
 pub fn data_dir() -> PathBuf {
     dirs().data
 }
+/// The cache folder: the platform's own unless `storage.toml` names another (see [`crate::storage`]).
 pub fn cache_dir() -> PathBuf {
-    dirs().cache
+    crate::storage::cache_dir()
 }
 
 /// The user's home folder, or "." if the environment doesn't say.

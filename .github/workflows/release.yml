@@ -55,4 +55,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.ASSET }}
-          generate_release_notes: true
+          # Written by hand: GitHub only sees one squashed commit per publish, so its own notes would be empty.
+          body_path: docs/releases/${{ github.ref_name }}.md

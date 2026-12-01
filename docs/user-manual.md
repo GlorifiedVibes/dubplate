@@ -189,6 +189,11 @@ the drive from your system before unplugging it. Please report how it goes on a 
 
 - **Output.** Click `OUTPUT …` in the top bar: pick the main output, and the headphones as either channels 3-4 of the same
   card or a second device. **Refresh devices** rescans.
+- **Sound delay** (Preferences → **Audio**): **Main delay** and **Headphones delay** show the delay Dubplate measured
+  for each output plus what you add, so the playhead matches what you hear. The easiest way to set it is **Set sound
+  delay** in Prepare's tap card. Each device keeps its own.
+- **Storage** (Preferences → **Storage**): where the analysis cache and the stems are kept, and a limit on the stems'
+  size (see *Where things are kept*).
 - **Importing beat grids** (library sidebar → **Import rekordbox grids…**): reuse the grids another program already made
   for your tracks, from its analysis folder (`PIONEER/USBANLZ` on a stick, or in the program's own data folder). Dubplate
   matches them by file name, checks each against the audio, and tells you which it used.
@@ -207,6 +212,11 @@ the drive from your system before unplugging it. Please report how it goes on a 
 | Settings, MIDI profiles | `~/.config/dubplate` | `%APPDATA%\Dubplate` | `~/Library/Application Support/Dubplate` |
 | Library, models, runtime | `~/.local/share/dubplate` | `%LOCALAPPDATA%\Dubplate` | `~/Library/Application Support/Dubplate` |
 | Analysis and stem caches | `~/.cache/dubplate` | `%LOCALAPPDATA%\Dubplate\cache` | `~/Library/Caches/Dubplate` |
+
+The caches can be moved: **Preferences → Storage** sets the cache folder, a separate folder for stems, and a limit on how
+much room the stems take (none by default; past it, the stems of the tracks played least recently are deleted and
+separated again when next wanted). The files already there are moved for you. The choice is saved in `storage.toml` in
+the settings folder. Everything in the caches can be made again from the music, so deleting them only costs time.
 
 To uninstall, delete the app and those folders.
 

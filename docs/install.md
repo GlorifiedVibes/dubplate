@@ -56,6 +56,11 @@ newer players). **This has not been tried on a real player yet** — please repo
 | Library, models, runtime | `~/.local/share/dubplate` | `%LOCALAPPDATA%\Dubplate` | `~/Library/Application Support/Dubplate` |
 | Analysis and stem caches | `~/.cache/dubplate` | `%LOCALAPPDATA%\Dubplate\cache` | `~/Library/Caches/Dubplate` |
 
+The caches can be moved: **Preferences → Storage** sets the cache folder, a separate folder for stems, and a limit on how
+much room the stems take (none by default; past it, the stems of the tracks played least recently are deleted and
+separated again when next wanted). The files already there are moved for you. The choice is saved in `storage.toml` in
+the settings folder. Everything in the caches can be made again from the music, so deleting them only costs time.
+
 If you used this program under its earlier name, Ferrite, move the three old folders (`ferrite` to `dubplate`, or `Ferrite` to `Dubplate`) to keep your library, cues, caches and models.
 
 To uninstall, delete the app and those three folders. Your music is never moved or modified.

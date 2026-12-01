@@ -16,7 +16,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS runs on Intel: GitHub's Apple silicon runners are often short of capacity, and the job was cancelled
+        # after waiting 15 minutes. The Apple silicon build is still compiled below (not run), and the release packages
+        # (release.yml) are built on Apple silicon.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +38,12 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Apple silicon compiles
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --workspace --all-targets --locked --target aarch64-apple-darwin
 
   # The libtorch engine is opt-in and not built here (it needs a multi-GB libtorch), but the build
   # without any stem engine must keep working.

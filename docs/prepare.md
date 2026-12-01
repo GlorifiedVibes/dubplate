@@ -13,6 +13,11 @@ Prepare has its own player. It always plays at normal speed (the pitch fader, jo
 * A deck playing and no headphone output: it will not play. It is never heard in the room during a set, and never
   in a recording.
 
+The **Play on** list beside the notes chooses where it plays: the main output, or the headphones (named by device;
+"not connected" when that device is missing). Set to the headphones, Prepare plays there even while the decks are quiet.
+When it cannot play (a deck playing, no headphones), the play button is greyed, Space does nothing, and a red **Can't
+play while a deck is playing** says so, with **Audio settings** beside it.
+
 ## The screen
 
 From the top: the track's name, tempo and where bar 1 is, two lights (does the grid fit, does bar 1 fit), and **Undo**,
@@ -109,6 +114,10 @@ invisible, one that is wrong is obvious.
   to the kicks" on, the beats are then put exactly on the kicks in the audio. Taps arrive late by a roughly fixed
   amount; the snap removes it, or set "tap delay" to take it off the taps. Tap on the beat, not on "1": bar 1 is
   separate.
+  While you tap, the card also says where the taps fall against the current grid: **on the beat**, **half a beat out**
+  or **between**. If the grid is right and your taps are steady, **Set sound delay** adds their average lateness to the
+  output's sound delay, so the playhead then matches what you hear on that output (each output keeps its own; see
+  Preferences → Audio). **Save for checking** keeps the taps and both grids in `tap-check.tsv` in the data folder.
 
 ## What has and has not been checked
 

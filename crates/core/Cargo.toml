@@ -27,6 +27,8 @@ signalsmith-stretch = "0.1"
 # Serialisation for track analysis cache
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
+# storage.toml (where the cache lives)
+toml = "0.8"
 
 # File hashing for cache keys
 sha2 = "0.10"

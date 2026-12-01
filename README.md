@@ -60,6 +60,7 @@ cargo build --release -p dubplate      # needs Rust; on Linux also a few system 
 | Decks, mixer, library, Prepare, waveform, stems, controllers | Used on Linux. Unit tests cover the logic; the audio and the screens are checked by ear and by eye. |
 | Tempo, bar 1 and sections | Measured on a small set of real tracks that were also checked by ear (see [docs/waveform.md](docs/waveform.md) and [docs/beat-analysis.md](docs/beat-analysis.md)). It works on those; **it will be wrong on some tracks**, which is why Prepare exists. |
 | Windows, macOS | Built and tested by CI; **never run**. Expect rough edges. |
+| Headphones on a second sound card | The routing and its sound delay are unit-tested; **not yet tried on the hardware**. |
 | USB export for CDJ / XDJ players | The files are checked against an independent reader of the format; **not tried on a real player**. |
 | Stem separation on the GPU | Linux with an NVIDIA GPU. DirectML (Windows) and CoreML (macOS) are written, not run. |
 

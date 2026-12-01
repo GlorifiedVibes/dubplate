@@ -76,6 +76,64 @@ pub fn from_fit(fit: &TapFit, old: BeatGrid, sample_rate: u32) -> BeatGrid {
     normalised(BeatGrid { bpm: fit.bpm as f32, offset: secs_to_chunks(down, sample_rate) }, sample_rate)
 }
 
+/// Where the taps fall against a grid's beats, ms, within half a beat (positive: the taps are later). `None` without
+/// a grid. Half a beat (either sign) means the grid is on the off-beat of what was tapped.
+pub fn taps_from_grid_ms(fit: &TapFit, g: BeatGrid, sample_rate: u32) -> Option<f64> {
+    if !g.is_valid() {
+        return None;
+    }
+    let p = 60.0 / g.bpm as f64;
+    let d = (fit.beat_secs - downbeat_secs(g, sample_rate)).rem_euclid(p);
+    Some(if d > p / 2.0 { d - p } else { d } * 1000.0)
+}
+
+/// A route's name for the screen.
+pub fn route_name(route: usize) -> &'static str {
+    if route == dubplate_engine::output::ROUTE_PHONES {
+        "Headphones"
+    } else {
+        "Main output"
+    }
+}
+
+/// What [`taps_from_grid_ms`] says, in words.
+pub fn taps_verdict(ms: f64, bpm: f32) -> String {
+    let p = 60_000.0 / bpm as f64;
+    if ms.abs() < 0.15 * p {
+        format!("taps {ms:+.0} ms from the grid: on the beat")
+    } else if ms.abs() > 0.35 * p {
+        format!("taps {ms:+.0} ms from the grid: half a beat out")
+    } else {
+        format!("taps {ms:+.0} ms from the grid: between beats")
+    }
+}
+
+/// One line of the tap check log (`tap-check.tsv` in the data folder): when, which file, the grid on screen and the
+/// analysed one, the tap delay, every tap (seconds into the track, as heard), and the sound delay already taken off
+/// them, so taps can be compared with any grid later.
+pub fn tap_log_line(
+    path: &std::path::Path,
+    grid: BeatGrid,
+    analysed: BeatGrid,
+    delay_ms: f32,
+    taps: &[f64],
+    sr: u32,
+    sound_delay_ms: f64,
+    heard_on: &str,
+) -> String {
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let taps: Vec<String> = taps.iter().map(|t| format!("{t:.4}")).collect();
+    format!(
+        "{when}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{delay_ms:.0}\t{}\t{sound_delay_ms:.0}\t{heard_on}\n",
+        path.display(),
+        grid.bpm,
+        downbeat_secs(grid, sr),
+        analysed.bpm,
+        downbeat_secs(analysed, sr),
+        taps.join(",")
+    )
+}
+
 /// The grid moved onto the strongest onsets of the audio, within [`SNAP_MAX_SECS`]. Unchanged if nothing is
 /// clearly better.
 pub fn snapped(g: BeatGrid, onsets: &[f32], frame_secs: f64, sample_rate: u32) -> BeatGrid {
@@ -291,15 +349,31 @@ pub struct PrepEvents {
     pub jump: Option<f64>,
     /// Run (Some(Some)) or stop (Some(None)) a loop on the prepare player.
     pub set_loop: Option<Option<(f64, f64)>>,
+    /// Add this many milliseconds to a route's sound delay correction (from taps on a track whose grid is right):
+    /// (`ROUTE_MAIN` or `ROUTE_PHONES`, ms).
+    pub add_sound_delay_ms: Option<(usize, f64)>,
+    /// Play in the headphones whenever there are some (true), or in the room while the decks are quiet (false).
+    pub prep_in_phones: Option<bool>,
+    /// Open Preferences (to set up headphones).
+    pub open_audio_settings: bool,
 }
 
 /// What the app tells the screen about the output.
 pub struct PrepStatus {
-    /// Where the player is being heard, or why it is not.
-    pub note: String,
-    pub warn: bool,
+    /// Why the player can't play now (it would be heard in the room over a deck), in a few words, then in full.
+    pub blocked: Option<(String, String)>,
     /// Another deck holds this track and is playing, so a save reaches it only after it is reloaded.
     pub deck_playing_it: bool,
+    /// The output the player is heard on, or would be if it started now (`ROUTE_MAIN` or `ROUTE_PHONES`).
+    pub route: usize,
+    /// The main output's device, for the Play on list.
+    pub main_name: String,
+    /// The headphones' device, when there are working headphones.
+    pub phones_name: Option<String>,
+    /// Headphones that are set up but not working (unplugged), by name.
+    pub phones_missing: Option<String>,
+    /// The headphones are chosen for Prepare.
+    pub in_phones: bool,
 }
 
 pub struct Prepare {
@@ -326,6 +400,21 @@ pub struct Prepare {
     loop_beats: f32,
     quantize: bool,
     taps: Vec<f64>,
+    /// How many taps there were when they were last saved for checking, so the button can say they are saved.
+    taps_saved: Option<usize>,
+    /// A sound delay correction asked for from the tap card, handed to the app with the next events.
+    sound_delay_ask: Option<(usize, f64)>,
+    /// The output the player is heard on (from the app, every frame), and the one the current taps were made on.
+    route: usize,
+    taps_route: usize,
+    /// A change to where Prepare plays, from the notes line, handed to the app with the next events.
+    ev_in_phones: Option<bool>,
+    /// The Audio settings button was pressed, handed to the app with the next events.
+    ev_open_prefs: bool,
+    /// Why it can't play now (from the app, every frame): the play button is dulled and says why.
+    cant_play: Option<String>,
+    /// The note as last drawn and when it appeared, so it can fade away.
+    note_seen: (String, std::time::Instant),
     fit: Option<Result<TapFit, TapError>>,
     pub tap_delay_ms: f32,
     snap_taps: bool,
@@ -434,6 +523,14 @@ impl Prepare {
             source,
             undo: Vec::new(),
             taps: Vec::new(),
+            taps_saved: None,
+            sound_delay_ask: None,
+            route: dubplate_engine::output::ROUTE_MAIN,
+            taps_route: dubplate_engine::output::ROUTE_MAIN,
+            ev_in_phones: None,
+            cant_play: None,
+            ev_open_prefs: false,
+            note_seen: (String::new(), std::time::Instant::now()),
             fit: None,
             tap_delay_ms: 0.0,
             snap_taps: true,
@@ -864,6 +961,9 @@ impl Prepare {
     }
 
     fn tap(&mut self, at_secs: f64) {
+        if self.taps.is_empty() {
+            self.taps_route = self.route;
+        }
         self.taps.push(at_secs);
         self.refit();
     }
@@ -892,6 +992,7 @@ impl Prepare {
         self.change(g, Source::Tapped);
         self.note = note;
         self.taps.clear();
+        self.taps_saved = None;
         self.fit = None;
     }
 
@@ -1119,6 +1220,13 @@ impl Prepare {
             self.suggest_cues();
             self.selected = self.cues.iter().filter_map(|c| c.hot_cue).max();
             self.auto_loop(self.head_frames, 8.0);
+            // taps on the off-beat of the grid, so the tap card has something to say
+            if self.grid.is_valid() {
+                let p = 60.0 / self.grid.bpm as f64;
+                let d = downbeat_secs(self.grid, self.track.sample_rate);
+                self.taps = (0..48).map(|k| d + (16.5 + k as f64) * p + 0.004 * ((k * 7) % 5) as f64).collect();
+                self.refit();
+            }
         }
     }
 
@@ -1146,7 +1254,7 @@ impl Prepare {
             }
             return;
         }
-        if hit(Key::Space) {
+        if hit(Key::Space) && (playing || self.cant_play.is_none()) {
             ev.toggle_play = true;
         }
         if hit(Key::Escape) {
@@ -1298,25 +1406,76 @@ impl Prepare {
         });
     }
 
-    /// Notes under the header: what the last action did, where the player is heard, a tempo warning.
+    /// The line under the header: which output it plays on, why it can't play (if it can't), and the last action's
+    /// note, which fades away.
     fn notes(&mut self, ui: &mut egui::Ui, status: &PrepStatus) {
+        let size = crate::theme::sz(12.0);
         ui.horizontal(|ui| {
-            ui.set_height(16.0);
-            if !self.note.is_empty() {
-                ui.label(RichText::new(&self.note).size(crate::theme::sz(11.0)).color(palette::text()));
-                ui.label(RichText::new("·").size(crate::theme::sz(11.0)).color(palette::text_dim()));
+            ui.set_height(22.0);
+            ui.label(RichText::new("Play on").size(size).color(palette::text_dim()));
+            let main = format!("Main output ({})", status.main_name);
+            let phones = status.phones_name.as_ref().map(|n| format!("Headphones ({n})"));
+            let chosen = match &phones {
+                Some(p) if status.in_phones => p.clone(),
+                _ => main.clone(),
+            };
+            egui::ComboBox::from_id_salt("prep_play_on").selected_text(RichText::new(chosen).size(size)).show_ui(
+                ui,
+                |ui| {
+                    if ui
+                        .selectable_label(!status.in_phones || phones.is_none(), &main)
+                        .on_hover_text("Heard in the room while the decks are quiet; a deck starting stops it")
+                        .clicked()
+                    {
+                        self.ev_in_phones = Some(false);
+                    }
+                    match (&phones, &status.phones_missing) {
+                        (Some(p), _) => {
+                            if ui
+                                .selectable_label(status.in_phones, p)
+                                .on_hover_text("Only in the headphones, so it carries on while the decks play")
+                                .clicked()
+                            {
+                                self.ev_in_phones = Some(true);
+                            }
+                        }
+                        (None, Some(m)) => {
+                            ui.add_enabled(false, egui::Button::new(format!("Headphones ({m}): not connected")));
+                        }
+                        (None, None) => {
+                            ui.add_enabled(false, egui::Button::new("Headphones: none set up"));
+                        }
+                    }
+                },
+            );
+            if let Some((short, why)) = &status.blocked {
+                ui.add_space(6.0);
+                let chip = egui::Frame::none()
+                    .fill(palette::bad().gamma_multiply(0.18))
+                    .stroke(egui::Stroke::new(1.0_f32, palette::bad()))
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                    .show(ui, |ui| ui.label(RichText::new(short).size(size).color(palette::text_bright())));
+                chip.response.on_hover_text(why);
+                if ui.button(RichText::new("Audio settings").size(size)).clicked() {
+                    self.ev_open_prefs = true;
+                }
             }
-            ui.label(RichText::new(&status.note).size(crate::theme::sz(11.0)).color(if status.warn {
-                palette::bad()
-            } else {
-                palette::text_dim()
-            }));
+            // the last action's note: shown for a few seconds, then faded out
+            if self.note != self.note_seen.0 {
+                self.note_seen = (self.note.clone(), std::time::Instant::now());
+            }
+            let age = self.note_seen.1.elapsed().as_secs_f32();
+            let alpha = (1.0 - (age - 4.0) / 1.0).clamp(0.0, 1.0);
+            if !self.note.is_empty() && alpha > 0.0 {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&self.note).size(size).color(palette::text().gamma_multiply(alpha)));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            }
             if status.deck_playing_it {
-                ui.label(
-                    RichText::new("·  A deck that is playing this track takes the saved grid when it is loaded again.")
-                        .size(crate::theme::sz(11.0))
-                        .color(palette::text_dim()),
-                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Deck playing this track").size(size).color(palette::text_dim()))
+                    .on_hover_text("A deck is playing this track: it takes the saved grid when it is loaded again");
             }
         });
         let (mut switch, mut dismiss) = (false, false);
@@ -1661,8 +1820,16 @@ impl Prepare {
                 ev.jump = Some(self.step(1.0, false));
             }
             let play = if playing { Icon::Pause } else { Icon::Play };
-            if icon_button(ui, egui::vec2(58.0, 30.0), play, true, "Play or pause (Space)").clicked() {
-                ev.toggle_play = true;
+            match self.cant_play.clone().filter(|_| !playing) {
+                // dulled: it would be heard in the room over a deck
+                Some(why) => {
+                    icon_button(ui, egui::vec2(58.0, 30.0), play, false, &why);
+                }
+                None => {
+                    if icon_button(ui, egui::vec2(58.0, 30.0), play, true, "Play or pause (Space)").clicked() {
+                        ev.toggle_play = true;
+                    }
+                }
             }
             if icon_button(ui, small, Icon::FwdBeat, false, "On a beat (Right)").clicked() {
                 ev.jump = Some(self.step(1.0, true));
@@ -2299,7 +2466,43 @@ impl Prepare {
             }
             if ui.add_enabled(!self.taps.is_empty(), egui::Button::new("Clear")).clicked() {
                 self.taps.clear();
+                self.taps_saved = None;
                 self.fit = None;
+            }
+            let saved = self.taps_saved == Some(self.taps.len());
+            if ui
+                .add_enabled(ok && !saved, egui::Button::new(if saved { "Saved" } else { "Save for checking" }))
+                .on_hover_text(format!(
+                    "Adds these taps, with this track's grids, to {} (the grid is not changed)",
+                    tap_log_path().display()
+                ))
+                .on_disabled_hover_text(if saved {
+                    format!(
+                        "Saved to {}. Tap more, or clear and tap again, to save another go.",
+                        tap_log_path().display()
+                    )
+                } else {
+                    "Tap at least a few beats first".to_owned()
+                })
+                .clicked()
+            {
+                let line = tap_log_line(
+                    &self.path,
+                    self.grid,
+                    self.analysed,
+                    self.tap_delay_ms,
+                    &self.taps,
+                    self.track.sample_rate,
+                    dubplate_engine::output::heard_delay_secs(self.taps_route) * 1000.0,
+                    route_name(self.taps_route),
+                );
+                self.note = match append_tap_log(&line) {
+                    Ok(()) => {
+                        self.taps_saved = Some(self.taps.len());
+                        format!("{} taps saved for checking", self.taps.len())
+                    }
+                    Err(e) => format!("Could not save the taps: {e}"),
+                };
             }
         });
         let line = match &self.fit {
@@ -2312,10 +2515,25 @@ impl Prepare {
                 f.rms_ms
             ),
             Some(Err(e)) => format!("{} taps: {e}", self.taps.len()),
-            None if self.taps.is_empty() => "No taps yet".to_owned(),
+            None if self.taps.is_empty() => format!(
+                "No taps yet ({} delay {:.0} ms)",
+                route_name(self.route).to_lowercase(),
+                dubplate_engine::output::heard_delay_secs(self.route) * 1000.0
+            ),
             None => format!("{} tap", self.taps.len()),
         };
         ui.label(RichText::new(line).monospace().size(crate::theme::sz(11.0)).color(palette::text()));
+        if let Some(Ok(f)) = &self.fit {
+            if let Some(ms) = taps_from_grid_ms(f, self.grid, self.track.sample_rate) {
+                ui.label(
+                    RichText::new(taps_verdict(ms, self.grid.bpm))
+                        .monospace()
+                        .size(crate::theme::sz(11.0))
+                        .color(palette::text_mid()),
+                )
+                .on_hover_text("Tap on the kicks. On the beat: the grid is on them. Half a beat out: the grid is on the off-beat (the bass between the kicks).");
+            }
+        }
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.snap_taps, "then snap to the kicks")
                 .on_hover_text("After the taps set the tempo, put the beats exactly on the kicks in the audio");
@@ -2327,12 +2545,43 @@ impl Prepare {
             {
                 self.refit();
             }
+            let off = match &self.fit {
+                Some(Ok(f)) => taps_from_grid_ms(f, self.grid, self.track.sample_rate),
+                _ => None,
+            };
+            // within a third of a beat: further than that is more likely a grid off by half a beat than a delay
+            let usable = off.filter(|ms| ms.abs() < 20_000.0 / self.grid.bpm.max(1.0) as f64);
+            if ui
+                .add_enabled(usable.is_some(), egui::Button::new("Set sound delay"))
+                .on_hover_text(
+                    "On a track whose grid you know is right: tap along to the kicks, then press this. The taps' \
+                     distance from the grid is added to the sound delay (Preferences, Audio), so the playhead shows \
+                     what you hear.",
+                )
+                .on_disabled_hover_text("Tap along to a track whose grid you know is right first")
+                .clicked()
+            {
+                if let Some(ms) = usable {
+                    self.sound_delay_ask = Some((self.taps_route, ms));
+                    self.taps.clear();
+                    self.taps_saved = None;
+                    self.fit = None;
+                    self.note = format!("{} delay moved {ms:+.0} ms: tap again to check", route_name(self.taps_route));
+                }
+            }
         });
     }
 
     /// The whole screen. `deck` is the prepare player.
     pub fn show(&mut self, ui: &mut egui::Ui, deck: &DeckHandle, status: &PrepStatus) -> PrepEvents {
-        let mut ev = PrepEvents::default();
+        let mut ev = PrepEvents {
+            add_sound_delay_ms: self.sound_delay_ask.take(),
+            prep_in_phones: self.ev_in_phones.take(),
+            open_audio_settings: std::mem::take(&mut self.ev_open_prefs),
+            ..Default::default()
+        };
+        self.route = status.route;
+        self.cant_play = status.blocked.as_ref().map(|b| b.1.clone());
         // a hold whose button was let go of while no widget saw it (a screen change) must not stay stuck
         if self.hold.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.release_hold(&mut ev);
@@ -2342,8 +2591,14 @@ impl Prepare {
         let sr = self.track.sample_rate;
         let playing = deck.shared.is_playing.load(std::sync::atomic::Ordering::Relaxed);
         let observed = deck.shared.position_frames.load(std::sync::atomic::Ordering::Relaxed) as f64;
-        self.head_frames =
-            self.playhead.update(observed, sr as f64, playing, std::time::Instant::now(), 0.06 * sr as f64);
+        self.head_frames = self.playhead.update_heard(
+            observed,
+            sr as f64,
+            playing,
+            std::time::Instant::now(),
+            0.06 * sr as f64,
+            dubplate_engine::output::heard_delay_secs(self.route),
+        );
         let progress = (self.head_frames / self.track.duration_frames.max(1) as f64).clamp(0.0, 1.0);
 
         // the waveform takes the height the rest of the screen leaves, within reason
@@ -2556,6 +2811,26 @@ fn icon_button(ui: &mut egui::Ui, size: egui::Vec2, icon: Icon, main: bool, tip:
     resp.on_hover_text(tip)
 }
 
+fn tap_log_path() -> PathBuf {
+    dubplate_engine::paths::data_dir().join("tap-check.tsv")
+}
+
+fn append_tap_log(line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = tap_log_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let new = !path.exists();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    if new {
+        f.write_all(
+            b"unix_time\tfile\tgrid_bpm\tgrid_downbeat_s\tanalysed_bpm\tanalysed_downbeat_s\ttap_delay_ms\ttaps_s\tsound_delay_ms\theard_on\n",
+        )?;
+    }
+    f.write_all(line.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2600,6 +2875,20 @@ mod tests {
     fn beat_here_puts_a_beat_on_the_playhead() {
         let g = beat_here(grid(128.0, 0.0), 12.345, SR);
         assert!((downbeat_secs(g, SR) - 12.345).abs() < 1e-9);
+    }
+
+    #[test]
+    fn taps_on_the_off_beat_say_half_a_beat() {
+        let g = grid(160.0, 1.0);
+        let p = 60.0 / 160.0;
+        let on = taps_from_grid_ms(&TapFit::from_grid(160.0, 1.012 + 30.0 * p), g, SR).unwrap();
+        assert!((on - 12.0).abs() < 0.01, "{on}");
+        assert!(taps_verdict(on, 160.0).contains("on the beat"));
+        let off = taps_from_grid_ms(&TapFit::from_grid(160.0, 1.0 + 30.5 * p), g, SR).unwrap();
+        assert!((off.abs() - p * 500.0).abs() < 0.01, "{off}");
+        assert!(taps_verdict(off, 160.0).contains("half a beat out"));
+        assert!(taps_verdict(-80.0, 160.0).contains("between"));
+        assert!(taps_from_grid_ms(&TapFit::from_grid(160.0, 1.0), grid(0.0, 1.0), SR).is_none());
     }
 
     #[test]

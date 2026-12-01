@@ -154,7 +154,7 @@ the machine this was written on: median 2.1 ms a frame, worst 6.9 ms (before thi
 
 ## Data and caches
 
-Dubplate writes analysis (`.bin`), waveform summaries (`.wave`) and stems (`.stems`) to its cache folder, keyed by a hash of
+Dubplate writes analysis (`.bin`), waveform summaries (`.wave`) and stems (`.stems`) to its cache folder (`storage.toml` can move it; stems may have a folder of their own), keyed by a hash of
 the file's path. Delete the cache folder to force a fresh analysis; `DUBPLATE_NO_CACHE=1` makes stem separation ignore its
 cache. The library database is SQLite (`library.db`) in the data folder. Paths are in [install.md](install.md).
 

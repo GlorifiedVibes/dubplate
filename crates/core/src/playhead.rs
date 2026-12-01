@@ -14,6 +14,8 @@ pub struct Playhead {
     at: Option<Instant>,
     /// How far the published position was ahead of the estimate at each recent update.
     recent: VecDeque<(Instant, f64)>,
+    /// Where playback last started or jumped to: until the sound card has played its delay, that is still what is heard.
+    hold: f64,
 }
 
 /// How fast the estimate is pulled towards the audio (per second) while it is close to it.
@@ -35,7 +37,7 @@ impl Default for Playhead {
 
 impl Playhead {
     pub fn new() -> Self {
-        Self { pos: 0.0, at: None, recent: VecDeque::with_capacity(64) }
+        Self { pos: 0.0, at: None, recent: VecDeque::with_capacity(64), hold: 0.0 }
     }
 
     /// `observed` is the published position and `rate` the playback speed, both in source frames
@@ -44,6 +46,7 @@ impl Playhead {
     pub fn update(&mut self, observed: f64, rate: f64, playing: bool, now: Instant, snap: f64) -> f64 {
         let Some(at) = self.at.filter(|_| playing) else {
             self.pos = observed;
+            self.hold = observed;
             self.at = Some(now);
             self.recent.clear();
             return self.pos;
@@ -54,6 +57,7 @@ impl Playhead {
         self.at = Some(now);
         if err.abs() > snap {
             self.pos = observed;
+            self.hold = observed;
             self.recent.clear();
             return self.pos;
         }
@@ -73,6 +77,30 @@ impl Playhead {
         }
         self.pos = predicted + step;
         self.pos
+    }
+
+    /// [`update`](Self::update), then moved back to what is being heard: the decks publish the frame they have just
+    /// handed to the sound card, which plays it `delay_secs` later. Right after playback starts or jumps, the place it
+    /// started from is shown until its sound arrives, so the playhead waits instead of going backwards.
+    pub fn update_heard(
+        &mut self,
+        observed: f64,
+        rate: f64,
+        playing: bool,
+        now: Instant,
+        snap: f64,
+        delay_secs: f64,
+    ) -> f64 {
+        let pos = self.update(observed, rate, playing, now, snap);
+        if !playing || delay_secs <= 0.0 {
+            return pos;
+        }
+        let heard = pos - delay_secs * rate;
+        if rate >= 0.0 {
+            heard.max(self.hold.min(pos))
+        } else {
+            heard.min(self.hold.max(pos))
+        }
     }
 }
 
@@ -102,6 +130,29 @@ mod tests {
             out.push(if smooth { p.update(published, RATE, true, at, 0.06 * RATE) } else { published });
         }
         out
+    }
+
+    #[test]
+    fn what_is_heard_waits_for_the_sound_card_then_trails_it_by_its_delay() {
+        let t0 = Instant::now();
+        let mut p = Playhead::new();
+        let delay = 0.1;
+        assert_eq!(p.update_heard(10_000.0, RATE, false, t0, 0.06 * RATE, delay), 10_000.0);
+        let mut last = 10_000.0;
+        for i in 1..=60 {
+            let t = i as f64 / 60.0;
+            let published = 10_000.0 + (t * RATE / BLOCK).floor() * BLOCK;
+            let shown = p.update_heard(published, RATE, true, t0 + Duration::from_secs_f64(t), 0.06 * RATE, delay);
+            assert!(shown >= last - 1.0, "went backwards at {t}: {shown} after {last}");
+            if t < 0.09 {
+                assert_eq!(shown, 10_000.0, "moved at {t}s, before the first sound was heard");
+            }
+            if t > 0.5 {
+                let truth = 10_000.0 + (t - delay) * RATE;
+                assert!((shown - truth).abs() < BLOCK * 1.5, "at {t}s showed {shown}, heard {truth}");
+            }
+            last = shown;
+        }
     }
 
     #[test]

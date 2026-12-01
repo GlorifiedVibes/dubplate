@@ -18,6 +18,7 @@ pub mod pitch;
 pub mod recorder;
 pub mod stem_pipeline;
 pub mod stems;
+pub mod storage;
 pub mod stretch;
 pub mod threads;
 #[cfg(feature = "vst3-host")]

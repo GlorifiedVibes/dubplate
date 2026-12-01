@@ -80,7 +80,8 @@ fn phrase_start_delay_frames(
 /// to settle, writes the window as a PPM image and quits. `DUBPLATE_SHOT_AT` (seconds) moves the playhead,
 /// `DUBPLATE_SHOT_TAB=grid` shows the Grid tools, `DUBPLATE_SHOT_DEMO=1` puts cues and a loop on it.
 /// `DUBPLATE_SHOT_DECK=1` puts the track on deck A and plays it with the library showing instead, for four seconds.
-/// `DUBPLATE_SHOT_PREFS=1` has the Preferences window open too.
+/// `DUBPLATE_SHOT_PREFS=1` has the Preferences window open too. `DUBPLATE_SHOT_BLOCKED=1` shows Prepare as it is
+/// when a deck is playing and there are no headphones.
 /// Either way the time the screen's own code took per frame is logged (`frame cpu`), which is how a change that is
 /// meant to make drawing cheaper is checked.
 struct Shot {
@@ -91,6 +92,7 @@ struct Shot {
     demo: bool,
     deck: bool,
     prefs: bool,
+    blocked: bool,
     /// Frames drawn since Prepare opened; `None` before it is asked for.
     frames: Option<u32>,
     /// Seconds of processor time each frame took, once things have settled.
@@ -108,6 +110,7 @@ impl Shot {
             demo: var("DUBPLATE_SHOT_DEMO").is_some(),
             deck: var("DUBPLATE_SHOT_DECK").is_some(),
             prefs: var("DUBPLATE_SHOT_PREFS").is_some(),
+            blocked: var("DUBPLATE_SHOT_BLOCKED").is_some(),
             frames: None,
             cpu: Vec::new(),
         })
@@ -235,8 +238,6 @@ pub struct DubplateApp {
     /// The Prepare screen's own player, and the screen when it is open.
     prep: DeckHandle,
     prepare: Option<Prepare>,
-    /// Whether a deck was playing when the prepare player last started (it is then heard in the headphones only).
-    prep_started_over_decks: bool,
 }
 
 /// Index the decode thread uses for a track going to the Prepare screen instead of a deck.
@@ -250,6 +251,7 @@ fn open_audio(
     monitor: &Arc<dubplate_engine::MonitorControls>,
     record_sink: &RecordSink,
 ) -> Result<(AudioOutput, [DeckHandle; 2], DeckHandle), String> {
+    settings.apply_to_engine(monitor);
     let (handle_a, player_a) = create_deck_pair(Arc::new(DeckShared::default()));
     let (handle_b, player_b) = create_deck_pair(Arc::new(DeckShared::default()));
     let (handle_p, player_p) = create_deck_pair(Arc::new(DeckShared::default()));
@@ -392,7 +394,6 @@ impl DubplateApp {
             shot: Shot::from_env(),
             audio_priority_logged: false,
             prepare: None,
-            prep_started_over_decks: false,
         }
     }
 
@@ -1007,9 +1008,14 @@ impl DubplateApp {
                         p.set_up_for_a_picture(shot.grid_tab, shot.demo);
                     }
                 }
-                if n == 30 {
+                if n == 30 && !shot.blocked {
                     self.prep.send(DeckCommand::SetGain(0.0)); // silently: nobody asked to hear it
                     self.prep_toggle_play();
+                }
+                if n == 40 && shot.blocked {
+                    if let Some(p) = self.prepare.as_mut() {
+                        p.note = "Moved bar 1 a beat later".into(); // a note, to see it beside the warning
+                    }
                 }
                 if n == 200 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
@@ -1092,7 +1098,6 @@ impl DubplateApp {
         if playing {
             self.prep.send(DeckCommand::Pause);
         } else {
-            self.prep_started_over_decks = self.deck_playing(0) || self.deck_playing(1);
             self.monitor.prep_blocked.store(false, Ordering::Relaxed);
             self.prep.send(DeckCommand::SetTempo(1.0));
             self.prep.send(DeckCommand::Play);
@@ -1101,33 +1106,47 @@ impl DubplateApp {
 
     /// What to tell the user about where the prepare player is (or is not) being heard.
     fn prep_status(&self) -> PrepStatus {
-        let decks = self.deck_playing(0) || self.deck_playing(1);
+        use dubplate_engine::output::{ROUTE_MAIN, ROUTE_PHONES};
+        let pretend = self.shot.as_ref().is_some_and(|s| s.blocked);
+        let decks = self.deck_playing(0) || self.deck_playing(1) || pretend;
         let playing = self.prep.shared.is_playing.load(Ordering::Relaxed);
         let phones = self._audio.monitor_active;
-        let (note, warn) = if self.monitor.prep_blocked.load(Ordering::Relaxed) {
-            (format!("Can't play: a deck is playing and there is no working headphone output ({}). Set one in the audio settings, or stop the deck.", self._audio.monitor_status), true)
-        } else if playing && self.prep_started_over_decks {
-            ("Playing in the headphones only.".to_owned(), false)
-        } else if playing {
-            ("Playing on the main output. It stops if a deck starts.".to_owned(), false)
-        } else if decks && phones {
-            ("A deck is playing: Prepare will play in the headphones only.".to_owned(), false)
-        } else if decks {
+        let in_phones = self.audio_settings.prep_in_phones;
+        let heard = self.monitor.prep_heard.load(Ordering::Relaxed);
+        // headphones that are set up but did not open (most often: unplugged)
+        let phones_missing = if phones { None } else { self.audio_settings.route_label(ROUTE_PHONES) };
+        let blocked = (!playing && decks && !phones).then(|| {
+            let why = match &phones_missing {
+                Some(m) => format!("the headphones ({m}) aren't connected"),
+                None => "no headphones are set up".to_owned(),
+            };
             (
+                "Can't play while a deck is playing".to_owned(),
                 format!(
-                    "A deck is playing and there is no working headphone output ({}), so Prepare can't play yet.",
-                    self._audio.monitor_status
+                    "Prepare would be heard in the room, and {why}. Connect them or choose them in Preferences, \
+                     Audio, or stop the deck."
                 ),
-                true,
             )
-        } else {
-            ("Prepare plays on the main output while no deck is playing.".to_owned(), false)
-        };
+        });
         let deck_playing_it = (0..2).any(|d| {
             self.deck_playing(d)
                 && self.decks[d].track_path.as_deref() == self.prepare.as_ref().map(|p| p.path.as_path())
         });
-        PrepStatus { note, warn, deck_playing_it }
+        let route = match heard {
+            2 => ROUTE_PHONES,
+            1 => ROUTE_MAIN,
+            _ if phones && (in_phones || decks) => ROUTE_PHONES,
+            _ => ROUTE_MAIN,
+        };
+        PrepStatus {
+            blocked,
+            phones_missing,
+            deck_playing_it,
+            route,
+            main_name: self.audio_settings.route_label(ROUTE_MAIN).unwrap_or_default(),
+            phones_name: if phones { self.audio_settings.route_label(ROUTE_PHONES) } else { None },
+            in_phones,
+        }
     }
 
     fn save_prepare(&mut self) {
@@ -1518,7 +1537,15 @@ impl eframe::App for DubplateApp {
         let prep_status = if self.prepare.is_some() {
             self.prep_status()
         } else {
-            PrepStatus { note: String::new(), warn: false, deck_playing_it: false }
+            PrepStatus {
+                blocked: None,
+                phones_missing: None,
+                deck_playing_it: false,
+                route: dubplate_engine::output::ROUTE_MAIN,
+                main_name: String::new(),
+                phones_name: None,
+                in_phones: false,
+            }
         };
         let deck_refs: [DeckRef; 2] = [0usize, 1].map(|i| DeckRef {
             path: self.decks[i].track_path.clone(),
@@ -1604,6 +1631,20 @@ impl eframe::App for DubplateApp {
             }
             if let Some(l) = ev.set_loop {
                 self.prep.send(DeckCommand::SetLoop(l));
+            }
+            if let Some((route, ms)) = ev.add_sound_delay_ms {
+                let now = self.audio_settings.delay_ms(route);
+                self.audio_settings.set_delay_ms(route, (now as f64 + ms).round() as i32);
+                self.audio_settings.apply_to_engine(&self.monitor);
+                self.audio_settings.save();
+            }
+            if ev.open_audio_settings {
+                self.prefs.open = true;
+            }
+            if let Some(on) = ev.prep_in_phones {
+                self.audio_settings.prep_in_phones = on;
+                self.audio_settings.apply_to_engine(&self.monitor);
+                self.audio_settings.save();
             }
             // after the jump and the loop, so it starts from the right place
             if ev.play && !self.prep.shared.is_playing.load(Ordering::Relaxed) {

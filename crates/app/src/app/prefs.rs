@@ -1,6 +1,10 @@
 //! Preferences window: MIDI controllers, profiles, importing mappings, live monitor.
 
-use std::sync::mpsc;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+
+use dubplate_engine::storage::{self, MoveProgress, Storage};
 
 use egui::{vec2, RichText};
 
@@ -28,12 +32,19 @@ pub struct PrefsState {
     scale_drag: Option<f32>,
     /// What happened to the last attempt to write the theme file.
     theme_msg: Option<(String, bool)>,
+    /// The stems' file count and bytes, measured when the window opens and after a change (not every frame).
+    stems_usage: Option<(usize, u64)>,
+    /// Files being moved to a new cache or stems folder: what, and how far it has got.
+    moving: Option<(String, Arc<MoveProgress>)>,
+    /// The last storage change's outcome.
+    storage_msg: Option<(String, bool)>,
 }
 
 impl DubplateApp {
     pub(super) fn show_prefs(&mut self, ctx: &egui::Context) {
         self.poll_import();
         if !self.prefs.open {
+            self.prefs.stems_usage = None;
             return;
         }
 
@@ -59,6 +70,9 @@ impl DubplateApp {
                     ui.add_space(10.0);
                     heading(ui, "AUDIO");
                     self.audio_section(ui, &mut audio, &mut refresh_devices);
+                    ui.add_space(10.0);
+                    heading(ui, "STORAGE");
+                    self.storage_section(ui);
                     ui.add_space(10.0);
                     heading(ui, "MIDI CONTROLLERS");
                     if let Some(e) = &self.midi.error {
@@ -282,8 +296,14 @@ impl DubplateApp {
             self.audio_devices = dubplate_engine::list_output_devices_with_channels();
         }
         if audio != self.audio_settings {
+            let restart = self.audio_settings.needs_restart(&audio);
             self.audio_settings = audio;
-            self.prefs.audio_apply = true;
+            if restart {
+                self.prefs.audio_apply = true;
+            } else {
+                self.audio_settings.apply_to_engine(&self.monitor);
+                self.audio_settings.save();
+            }
         }
         if !open && self.prefs.editor.take().is_some() {
             midi_learn::cancel(&self.midi.learn);
@@ -440,6 +460,33 @@ impl DubplateApp {
                 }
             });
             ui.end_row();
+
+            use dubplate_engine::output::{heard_delay_secs, measured_delay_ms, ROUTE_MAIN, ROUTE_PHONES};
+            for (route, name) in [(ROUTE_MAIN, "Main delay"), (ROUTE_PHONES, "Headphones delay")] {
+                if audio.route_key(route).is_none() {
+                    continue;
+                }
+                ui.label(name);
+                ui.horizontal(|ui| {
+                    ui.label(format!("{:.0} ms measured, plus", measured_delay_ms(route)));
+                    let mut ms = audio.delay_ms(route);
+                    if ui
+                        .add(egui::DragValue::new(&mut ms).range(-200..=500).suffix(" ms").speed(1.0))
+                        .on_hover_text(
+                            "How much later this output is heard than Dubplate measures (Bluetooth headphones add \
+                             150 ms or more), kept for each device. It moves the playhead and the waveform to what you \
+                             hear; the sound itself is unchanged. To set it, play a track whose grid you know is right \
+                             in Prepare on this output, tap along and press \"Set sound delay\".",
+                        )
+                        .changed()
+                    {
+                        audio.set_delay_ms(route, ms);
+                    }
+                    let total = heard_delay_secs(route) * 1000.0;
+                    ui.label(RichText::new(format!("= {total:.0} ms")).color(palette::text_dim()));
+                });
+                ui.end_row();
+            }
         });
         ui.horizontal(|ui| {
             if ui.button("Refresh devices").clicked() {
@@ -583,6 +630,173 @@ impl DubplateApp {
         if let Some((msg, ok)) = &st.theme_msg {
             ui.colored_label(if *ok { palette::ok() } else { palette::bad() }, msg);
         }
+    }
+}
+
+impl DubplateApp {
+    fn storage_section(&mut self, ui: &mut egui::Ui) {
+        let st = &mut self.prefs;
+        let now = storage::current();
+        let moving = st.moving.as_ref().is_some_and(|(_, p)| !p.finished.load(Ordering::Relaxed));
+        if st.stems_usage.is_none() && !moving {
+            st.stems_usage = Some(storage::stems_usage());
+        }
+        let dim = |t: &str| RichText::new(t).size(crate::theme::sz(12.0)).color(palette::text_dim());
+        let mut change: Option<Storage> = None;
+        let mut evict = false;
+
+        egui::Grid::new("storage").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            ui.label("Cache folder");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(now.cache_dir().display().to_string()).color(palette::text()));
+                ui.add_enabled_ui(!moving, |ui| {
+                    if ui.button("Choose…").on_hover_text("Its files are moved to the new folder").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_directory(now.cache_dir()).pick_folder() {
+                            change = Some(Storage { cache_dir: Some(dir), ..now.clone() });
+                        }
+                    }
+                    if now.cache_dir.is_some() && ui.button("Default").clicked() {
+                        change = Some(Storage { cache_dir: None, ..now.clone() });
+                    }
+                });
+                if ui.button("Open").clicked() {
+                    let _ = std::fs::create_dir_all(now.cache_dir());
+                    open_folder(&now.cache_dir());
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            ui.label(dim("Analysis, waveforms and stems. All of it can be made again from the music."));
+            ui.end_row();
+
+            ui.label("Stems folder");
+            ui.horizontal(|ui| {
+                let shown = match &now.stems_dir {
+                    Some(d) => d.display().to_string(),
+                    None => "Same as the cache folder".into(),
+                };
+                ui.label(RichText::new(shown).color(palette::text()));
+                ui.add_enabled_ui(!moving, |ui| {
+                    if ui.button("Choose…").on_hover_text("Its stems are moved to the new folder").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().set_directory(now.stems_dir()).pick_folder() {
+                            change = Some(Storage { stems_dir: Some(dir), ..now.clone() });
+                        }
+                    }
+                    if now.stems_dir.is_some() && ui.button("Same as cache").clicked() {
+                        change = Some(Storage { stems_dir: None, ..now.clone() });
+                    }
+                });
+            });
+            ui.end_row();
+
+            ui.label("Stems limit");
+            ui.horizontal(|ui| {
+                let mut on = now.stems_max_gb.is_some();
+                if ui
+                    .checkbox(&mut on, "Limit to")
+                    .on_hover_text("When the stems grow past this, those played least recently are deleted")
+                    .changed()
+                {
+                    let gb = on.then(|| now.stems_max_gb.unwrap_or(50.0));
+                    change = Some(Storage { stems_max_gb: gb, ..now.clone() });
+                    evict = on;
+                }
+                let mut gb = now.stems_max_gb.unwrap_or(50.0);
+                let r =
+                    ui.add_enabled(on, egui::DragValue::new(&mut gb).range(1.0..=10_000.0).speed(1.0).suffix(" GB"));
+                if on && r.changed() {
+                    change = Some(Storage { stems_max_gb: Some(gb), ..now.clone() });
+                }
+                // Deleting waits until the number is settled, so dragging down past it does not throw stems away.
+                evict |= on && (r.drag_stopped() || r.lost_focus());
+                if !on {
+                    ui.label(dim("No limit"));
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            let usage = match st.stems_usage {
+                Some((0, _)) => "No stems saved".to_owned(),
+                Some((n, b)) => format!("Stems use {} ({n} track{})", gb_text(b), if n == 1 { "" } else { "s" }),
+                None => "Measuring…".to_owned(),
+            };
+            ui.label(dim(&usage));
+            ui.end_row();
+        });
+
+        if let Some((what, p)) = &st.moving {
+            let (done, total, failed) =
+                (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed), p.failed.load(Ordering::Relaxed));
+            if moving {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Moving {what}: {done} of {total} files"));
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                st.storage_msg = Some(if failed == 0 {
+                    (format!("Moved {total} {what} files"), true)
+                } else {
+                    (format!("Moved {what}, but {failed} of {total} files could not be moved (see the log)"), false)
+                });
+                st.moving = None;
+                st.stems_usage = None;
+            }
+        }
+        if let Some((msg, ok)) = &st.storage_msg {
+            ui.colored_label(if *ok { palette::ok() } else { palette::bad() }, msg);
+        }
+
+        if let Some(new) = change {
+            if let Err(e) = storage::set(new.clone()) {
+                st.storage_msg = Some((format!("Could not save storage.toml: {e}"), false));
+                return;
+            }
+            let new = storage::current();
+            st.storage_msg = None;
+            // What leaves which folder: the cache files follow the cache folder, the stems follow the stems folder.
+            let mut moves: Vec<(PathBuf, PathBuf, &'static [&'static str])> = Vec::new();
+            if new.cache_dir() != now.cache_dir() {
+                moves.push((now.cache_dir(), new.cache_dir(), &storage::CACHE_EXTS));
+            }
+            if new.stems_dir() != now.stems_dir() {
+                moves.push((now.stems_dir(), new.stems_dir(), &[storage::STEMS_EXT]));
+            }
+            if !moves.is_empty() {
+                let what = if moves.len() == 2 || moves[0].2.len() > 1 { "cache" } else { "stems" };
+                let p = Arc::new(MoveProgress::default());
+                st.moving = Some((what.to_owned(), p.clone()));
+                std::thread::spawn(move || {
+                    for (from, to, exts) in moves {
+                        if let Err(e) = storage::move_files(&from, &to, exts, &p) {
+                            log::warn!("moving {} to {}: {e}", from.display(), to.display());
+                            p.failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    storage::enforce_stems_limit(None);
+                    p.finished.store(true, Ordering::Relaxed);
+                });
+            }
+        }
+        if evict && st.moving.is_none() {
+            let (n, b) = storage::enforce_stems_limit(None);
+            st.stems_usage = None;
+            if n > 0 {
+                st.storage_msg =
+                    Some((format!("Deleted the stems of {n} tracks ({}) to fit the limit", gb_text(b)), true));
+            }
+        }
+    }
+}
+
+fn gb_text(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 10.0 {
+        format!("{gb:.0} GB")
+    } else if gb >= 0.1 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
     }
 }
 

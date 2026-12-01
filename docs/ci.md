@@ -5,7 +5,8 @@ Woodpecker, on the project's own server. Pipelines live in `.woodpecker/`.
 | Pipeline | When | What |
 |---|---|---|
 | `ci.yaml` | every push and pull request | `cargo fmt --check`, `cargo clippy` (errors fail; about 220 style warnings are being worked down), `cargo test --workspace --locked` |
-| `publish.yaml` | a push to `main` (a merged pull request is one), and `v*` tags; after `ci.yaml` passes | publishes to the public GitHub repository: see below |
+| `windows.yaml` | every push and pull request | builds for Windows (`x86_64-pc-windows-msvc`) with `cargo xwin` and runs `cargo test --workspace` under wine |
+| `publish.yaml` | a push to `main` (a merged pull request is one), and `v*` tags; after `ci.yaml` and `windows.yaml` pass | publishes to the public GitHub repository: see below |
 | `audit.yaml` | `Cargo.lock` or `.cargo/audit.toml` changes, and a cron job named `audit` (set it up in the repo's Woodpecker settings, daily or weekly) | `cargo audit` against RustSec |
 
 Run the same checks locally before pushing: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked && cargo test --workspace --locked`.
@@ -16,8 +17,11 @@ which `.git-blame-ignore-revs` hides from `git blame` (`git config blame.ignoreR
 **Audit ignores** are in `.cargo/audit.toml`, each with the reason and what would remove it: libtorch's zip (opt-in feature only) and the Linux accessibility bridge's XML parser (egui 0.29). Everything else fails the build. When egui is
 upgraded, remove the matching ignores.
 
-**Not covered here yet:** Windows and macOS (CI proves nothing there; `cargo xwin check --target x86_64-pc-windows-msvc -p dubplate` is run by hand), the
-accuracy check on real tracks (`barscore`, needs audio the CI cannot reach).
+**Windows** is checked by building with Microsoft's toolchain and running the tests under wine, which is not Windows: real audio
+devices, the GPU and the window are only tried by GitHub's Windows build after publishing. To run it locally:
+`CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine cargo xwin test --workspace --target x86_64-pc-windows-msvc` (needs clang 19 or newer).
+
+**Not covered here yet:** macOS (CI proves nothing there), the accuracy check on real tracks (`barscore`, needs audio the CI cannot reach).
 
 ## Publishing to GitHub
 

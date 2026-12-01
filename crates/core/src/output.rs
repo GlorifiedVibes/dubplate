@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering},
     Arc,
 };
 
@@ -10,6 +10,109 @@ use ringbuf::traits::{Consumer, Observer, Producer};
 use crate::deck::DeckPlayer;
 use crate::mic::MicProcessor;
 use crate::recorder::RecordSink;
+
+// ---------------------------------------------------------------------------
+// Output delay: how long after a deck publishes its playhead that frame is heard
+// ---------------------------------------------------------------------------
+
+/// Frames the sound card is asked to take at a time when nothing else is set (about 11 ms at 44.1 or 48 kHz). The
+/// system default can be far larger: on Linux through PipeWire it was about 1880 frames a block with some 175 ms
+/// queued, which put the waveform that far ahead of the sound.
+pub const DEFAULT_BUFFER_FRAMES: u32 = 512;
+
+static BUFFER_FRAMES: AtomicU32 = AtomicU32::new(DEFAULT_BUFFER_FRAMES);
+
+/// The main output (the room): the decks, and Prepare while it plays there.
+pub const ROUTE_MAIN: usize = 0;
+/// The headphones: channels 3-4 of the main device, or a second device.
+pub const ROUTE_PHONES: usize = 1;
+
+/// What the main stream's system reports as its delay (0 where it reports none, as ALSA does), microseconds.
+static MAIN_REPORTED_US: AtomicU32 = AtomicU32::new(0);
+/// The main stream's block: a deck publishes the end of the block it has just rendered, so that much is still to
+/// play. Microseconds.
+static MAIN_BLOCK_US: AtomicU32 = AtomicU32::new(0);
+/// The headphones are channels 3-4 of the main stream, so they share its delay.
+static PHONES_IN_MAIN: AtomicBool = AtomicBool::new(false);
+/// A separate headphone device: what waits in the buffer between the two devices, plus its own block and reported
+/// delay. Microseconds.
+static PHONES_US: AtomicU32 = AtomicU32::new(0);
+/// What the person adds to each route's measured delay for what the system does not report (set by tapping a track
+/// whose grid is right). Microseconds, may be negative.
+static EXTRA_DELAY_US: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+
+/// Frames per block to ask the sound card for on the next start; 0 leaves it to the system.
+pub fn set_buffer_frames(frames: u32) {
+    BUFFER_FRAMES.store(frames, Ordering::Relaxed);
+}
+
+/// The person's correction to a route's measured delay, in milliseconds.
+pub fn set_extra_delay_ms(route: usize, ms: i32) {
+    EXTRA_DELAY_US[route.min(1)].store(ms.saturating_mul(1000), Ordering::Relaxed);
+}
+
+/// The delay the audio callbacks measure for a route, in milliseconds.
+pub fn measured_delay_ms(route: usize) -> f64 {
+    let main = MAIN_REPORTED_US.load(Ordering::Relaxed) + MAIN_BLOCK_US.load(Ordering::Relaxed);
+    let us = if route == ROUTE_MAIN || PHONES_IN_MAIN.load(Ordering::Relaxed) {
+        main
+    } else {
+        MAIN_BLOCK_US.load(Ordering::Relaxed) + PHONES_US.load(Ordering::Relaxed)
+    };
+    us as f64 / 1000.0
+}
+
+/// Seconds from a deck's published playhead to the moment that frame is heard on `route`: what the screen takes
+/// off the playhead to show what is being heard.
+pub fn heard_delay_secs(route: usize) -> f64 {
+    let ms = measured_delay_ms(route) + EXTRA_DELAY_US[route.min(1)].load(Ordering::Relaxed) as f64 / 1000.0;
+    ms.max(0.0) / 1000.0
+}
+
+/// The delay the system reports for one callback, in seconds (0 when it reports nothing).
+fn reported_secs(info: &cpal::OutputCallbackInfo) -> f64 {
+    let ts = info.timestamp();
+    ts.playback.duration_since(&ts.callback).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Notes the main stream's delay for one callback of `frames` frames at `rate`.
+fn note_delay(info: &cpal::OutputCallbackInfo, frames: usize, rate: u32) {
+    MAIN_REPORTED_US.store((reported_secs(info) * 1e6) as u32, Ordering::Relaxed);
+    MAIN_BLOCK_US.store((frames as f64 / rate.max(1) as f64 * 1e6) as u32, Ordering::Relaxed);
+}
+
+/// Notes a separate headphone device's delay: `waiting_secs` in the buffer from the main stream when the callback
+/// began, then its block of `frames` at `rate`.
+fn note_phones_delay(info: &cpal::OutputCallbackInfo, waiting_secs: f64, frames: usize, rate: u32) {
+    let total = reported_secs(info) + waiting_secs + frames as f64 / rate.max(1) as f64;
+    PHONES_US.store((total * 1e6) as u32, Ordering::Relaxed);
+}
+
+/// The block size to ask `device` for: the setting kept inside what the device allows, if a stream opens with it.
+/// A device that refuses it gets the system's own.
+fn buffer_size_for(device: &cpal::Device, supported: &cpal::SupportedStreamConfig, channels: u16) -> cpal::BufferSize {
+    let want = BUFFER_FRAMES.load(Ordering::Relaxed);
+    let frames = match supported.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } if want > 0 => want.clamp(*min, *max),
+        _ => return cpal::BufferSize::Default,
+    };
+    let config = cpal::StreamConfig {
+        channels,
+        sample_rate: supported.sample_rate(),
+        buffer_size: cpal::BufferSize::Fixed(frames),
+    };
+    // try it with a silent stream first: the real one takes the mixer, which a failed attempt would lose
+    match device.build_output_stream(&config, |d: &mut [f32], _: &cpal::OutputCallbackInfo| d.fill(0.0), |_| {}, None) {
+        Ok(probe) => {
+            drop(probe);
+            cpal::BufferSize::Fixed(frames)
+        }
+        Err(e) => {
+            log::warn!("audio: {frames}-frame blocks refused ({e}), using the system's");
+            cpal::BufferSize::Default
+        }
+    }
+}
 
 /// Crossfader curve ids (shared as an atomic so the UI can switch live).
 pub const CF_SMOOTH: u32 = 0;
@@ -83,6 +186,11 @@ pub struct MonitorControls {
     /// A deck started while the prepare player was playing to the main pair, so it was stopped. The screen
     /// leaves Prepare and clears this.
     pub prep_exited: AtomicBool,
+    /// Play the prepare player in the headphones whenever there are headphones, not only while a deck plays: then
+    /// a deck starting never stops it.
+    pub prep_in_phones: AtomicBool,
+    /// Where the prepare player is being heard now: 0 nowhere, 1 the main output, 2 the headphones.
+    pub prep_heard: AtomicU8,
     /// The click track for checking a grid by ear, played with the prepare player.
     pub click: crate::click::ClickControls,
     /// One VST3 effect on the main output (see `vst3_host`).
@@ -112,6 +220,8 @@ impl Default for MonitorControls {
             peak: AtomicU32::new(0),
             prep_blocked: AtomicBool::new(false),
             prep_exited: AtomicBool::new(false),
+            prep_in_phones: AtomicBool::new(false),
+            prep_heard: AtomicU8::new(0),
             click: Default::default(),
             #[cfg(feature = "vst3-host")]
             insert: Default::default(),
@@ -210,6 +320,9 @@ struct Mixer {
     /// stops it; started while a deck plays it is heard only in the headphones (or refused without any).
     prep: Option<DeckPlayer>,
     prep_route: PrepRoute,
+    /// The headphones choice (`MonitorControls::prep_in_phones`) as last acted on: a change moves a playing prepare
+    /// player at once, where that is allowed.
+    prep_choice_seen: bool,
     click: crate::click::Click,
     out_rate: f32,
     scratch: Scratch,
@@ -271,16 +384,28 @@ impl Mixer {
             if !p.is_playing() {
                 self.prep_route = PrepRoute::Idle;
             } else if self.prep_route == PrepRoute::Idle {
-                if !decks_playing {
-                    self.prep_route = PrepRoute::Room;
-                    self.controls.prep_blocked.store(false, Ordering::Relaxed);
-                } else if monitoring {
+                let phones_first = self.controls.prep_in_phones.load(Ordering::Relaxed);
+                if monitoring && (decks_playing || phones_first) {
                     self.prep_route = PrepRoute::Phones;
+                    self.controls.prep_blocked.store(false, Ordering::Relaxed);
+                } else if !decks_playing {
+                    self.prep_route = PrepRoute::Room;
                     self.controls.prep_blocked.store(false, Ordering::Relaxed);
                 } else {
                     // A deck is playing and there is no headphone output: never into the room.
                     p.stop_now();
                     self.controls.prep_blocked.store(true, Ordering::Relaxed);
+                }
+            }
+            // The choice changed while it plays: into the headphones at once; back to the room only while it is quiet
+            // there. (A deck merely stopping never moves it into the room.)
+            let choice = self.controls.prep_in_phones.load(Ordering::Relaxed);
+            if choice != self.prep_choice_seen {
+                self.prep_choice_seen = choice;
+                match self.prep_route {
+                    PrepRoute::Room if choice && monitoring => self.prep_route = PrepRoute::Phones,
+                    PrepRoute::Phones if !choice && !decks_playing => self.prep_route = PrepRoute::Room,
+                    _ => {}
                 }
             }
             if self.prep_route == PrepRoute::Room && decks_playing {
@@ -290,6 +415,12 @@ impl Mixer {
             }
         }
         let prep_route = self.prep_route;
+        let heard = match prep_route {
+            PrepRoute::Idle => 0,
+            PrepRoute::Room => 1,
+            PrepRoute::Phones => 2,
+        };
+        self.controls.prep_heard.store(heard, Ordering::Relaxed);
         // The click follows the prepare player's playhead and goes wherever that goes.
         let click_on = prep_route != PrepRoute::Idle && self.controls.click.on.load(Ordering::Relaxed);
         let (click_bpm, click_down) = self.controls.click.grid();
@@ -644,6 +775,7 @@ pub fn start_audio_with_prep(
         mics,
         prep,
         prep_route: PrepRoute::Idle,
+        prep_choice_seen: false,
         click: Default::default(),
         out_rate: sample_rate as f32,
         scratch: Default::default(),
@@ -659,12 +791,20 @@ pub fn start_audio_with_prep(
         mixer.controls.deck_inserts[0].set_rate(sample_rate);
         mixer.controls.deck_inserts[1].set_rate(sample_rate);
     }
-    let config =
-        cpal::StreamConfig { channels, sample_rate: supported.sample_rate(), buffer_size: cpal::BufferSize::Default };
+    let buffer_size = buffer_size_for(&device, &supported, channels);
+    log::info!("audio: blocks {buffer_size:?}");
+    let config = cpal::StreamConfig { channels, sample_rate: supported.sample_rate(), buffer_size };
     let n = channels as usize;
+    MAIN_REPORTED_US.store(0, Ordering::Relaxed);
+    MAIN_BLOCK_US.store(0, Ordering::Relaxed);
+    PHONES_US.store(0, Ordering::Relaxed);
+    PHONES_IN_MAIN.store(same_device, Ordering::Relaxed);
     let stream = device.build_output_stream(
         &config,
-        move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| mixer.render(data, n, same_device),
+        move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+            mixer.render(data, n, same_device);
+            note_delay(info, data.len() / n.max(1), sample_rate);
+        },
         |err| log::error!("audio stream error: {err}"),
         None,
     )?;
@@ -711,12 +851,17 @@ fn open_monitor(
     };
     let (tx, rx) = ringbuf::HeapRb::<f32>::new(main_rate as usize / 2).split(); // 0.25 s of stereo
     let mut reader = MonitorReader::new(rx, main_rate, rate);
-    let config =
-        cpal::StreamConfig { channels, sample_rate: cfg.sample_rate(), buffer_size: cpal::BufferSize::Default };
+    let buffer_size = buffer_size_for(&device, &cfg, channels);
+    let config = cpal::StreamConfig { channels, sample_rate: cfg.sample_rate(), buffer_size };
+    let n = channels as usize;
     let stream = device
         .build_output_stream(
             &config,
-            move |data: &mut [f32], _| reader.render(data, channels as usize, offset),
+            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                let waiting = reader.fill() / main_rate.max(1) as f64;
+                reader.render(data, n, offset);
+                note_phones_delay(info, waiting, data.len() / n.max(1), rate);
+            },
             |err| log::error!("monitor stream error: {err}"),
             None,
         )
@@ -989,6 +1134,7 @@ mod tests {
             mics: vec![],
             prep: None,
             prep_route: PrepRoute::Idle,
+            prep_choice_seen: false,
             click: Default::default(),
             out_rate: 44100.0,
             scratch: Default::default(),
@@ -1096,6 +1242,7 @@ mod tests {
             mics: vec![],
             prep: Some(pp),
             prep_route: PrepRoute::Idle,
+            prep_choice_seen: false,
             click: Default::default(),
             out_rate: 44100.0,
             scratch: Default::default(),
@@ -1145,6 +1292,61 @@ mod tests {
         assert!(energy(&out, 0, 4) > 1.0 && energy(&out, 1, 4) > 1.0, "the main pair carries it");
         assert_eq!(energy(&out, 2, 4), 0.0);
         assert!(!m.controls.prep_blocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn set_to_the_headphones_it_stays_there_and_a_deck_starting_does_not_stop_it() {
+        let controls = Arc::new(MonitorControls::default());
+        controls.prep_in_phones.store(true, Ordering::Relaxed);
+        let mut m = prep_mixer(controls);
+        let mut out = vec![0.0f32; 4 * 4096];
+        m.render(&mut out, 4, true);
+        assert!(energy(&out, 2, 4) > 1.0, "in the headphones with nothing else playing");
+        assert_eq!(energy(&out, 0, 4), 0.0, "and not in the room");
+        assert_eq!(m.controls.prep_heard.load(Ordering::Relaxed), 2);
+        m.deck_a = playing_deck();
+        m.crossfader.store(1.0f32.to_bits(), Ordering::Relaxed);
+        m.render(&mut out, 4, true);
+        m.render(&mut out, 4, true);
+        assert!(m.prep.as_ref().unwrap().is_playing(), "a deck starting leaves it playing");
+        assert!(!m.controls.prep_exited.load(Ordering::Relaxed));
+        assert!(energy(&out, 2, 4) > 1.0 && energy(&out, 0, 4) < 1e-3);
+    }
+
+    #[test]
+    fn changing_the_choice_while_it_plays_moves_it_at_once() {
+        let controls = Arc::new(MonitorControls::default());
+        let mut m = prep_mixer(Arc::clone(&controls));
+        let mut out = vec![0.0f32; 4 * 4096];
+        m.render(&mut out, 4, true);
+        assert!(energy(&out, 0, 4) > 1.0, "starts in the room");
+        controls.prep_in_phones.store(true, Ordering::Relaxed);
+        m.render(&mut out, 4, true);
+        assert!(energy(&out, 2, 4) > 1.0 && energy(&out, 0, 4) < 1e-3, "moved to the headphones");
+        controls.prep_in_phones.store(false, Ordering::Relaxed);
+        m.render(&mut out, 4, true);
+        assert!(energy(&out, 0, 4) > 1.0 && energy(&out, 2, 4) < 1e-3, "and back, with the decks quiet");
+        // with a deck playing, choosing the room again leaves it in the headphones
+        controls.prep_in_phones.store(true, Ordering::Relaxed);
+        m.render(&mut out, 4, true);
+        m.deck_a = playing_deck();
+        m.crossfader.store(1.0f32.to_bits(), Ordering::Relaxed);
+        controls.prep_in_phones.store(false, Ordering::Relaxed);
+        m.render(&mut out, 4, true);
+        m.render(&mut out, 4, true);
+        assert!(energy(&out, 2, 4) > 1.0 && energy(&out, 0, 4) < 1e-3, "never into the room over a deck");
+        assert!(m.prep.as_ref().unwrap().is_playing());
+    }
+
+    #[test]
+    fn set_to_the_headphones_with_none_it_plays_in_the_room_as_before() {
+        let controls = Arc::new(MonitorControls::default());
+        controls.prep_in_phones.store(true, Ordering::Relaxed);
+        let mut m = prep_mixer(controls);
+        let mut out = vec![0.0f32; 2 * 4096];
+        m.render(&mut out, 2, false);
+        assert!(energy(&out, 0, 2) > 1.0);
+        assert_eq!(m.controls.prep_heard.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1264,6 +1466,7 @@ mod tests {
             mics: vec![],
             prep: None,
             prep_route: PrepRoute::Idle,
+            prep_choice_seen: false,
             click: Default::default(),
             out_rate: 44100.0,
             scratch: Default::default(),
